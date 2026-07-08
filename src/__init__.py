@@ -1,0 +1,1 @@
+"""Comic thumbnailer package."""

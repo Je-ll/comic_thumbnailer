@@ -1,0 +1,56 @@
+body {
+  font-family: sans-serif;
+  margin: 0;
+  overflow: hidden;
+}
+
+.toolbar {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  height: 42px;
+  padding: 0 8px;
+}
+
+button {
+  background: #111827;
+  border: 1px solid #4b5563;
+  border-radius: 6px;
+  color: #fff;
+  cursor: pointer;
+  padding: 7px 12px;
+}
+
+button:hover {
+  background: #1f2937;
+}
+
+#status {
+  color: #374151;
+  font-size: 14px;
+  margin-left: 8px;
+}
+
+#viewport {
+  background: #0b0f16;
+  border: 1px solid #303744;
+  overflow: auto;
+  position: relative;
+}
+
+#stage {
+  line-height: 0;
+  position: relative;
+  transform-origin: top left;
+}
+
+#photo,
+#overlay {
+  left: 0;
+  position: absolute;
+  top: 0;
+}
+
+#overlay {
+  cursor: crosshair;
+}
