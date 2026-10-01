@@ -14,7 +14,7 @@ class AppSettings:
     padding: int = 110
     gap: int = 34
     horizontal_gap: int | None = None
-    max_comics: int = 54
+    max_comics: int = 100
     thumbnail_group_size: int = 0
     layout: str = "auto"
     crop_padding_percent: float = 1.5

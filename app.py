@@ -253,7 +253,7 @@ def _manual_crop_editor(files: list[Path], settings: AppSettings) -> None:
     with right:
         status = "Done" if result.method == "manual" else "Needs crop"
         st.metric("Status", status, f"{current + 1} of {total}")
-        st.image(bgr_to_rgb(result.cropped_bgr), caption="Current crop", use_container_width=True)
+        st.image(bgr_to_rgb(result.cropped_bgr), caption="Current crop", width="stretch")
         if result.method == "manual":
             st.caption("Current saved corners")
             st.code(json.dumps(result.corners, indent=2), language="json")
@@ -328,16 +328,20 @@ def streamlit_app() -> None:
             thumbnail_group_size = st.number_input(
                 "Comics per thumbnail",
                 1,
-                15,
+                30,
                 int(saved_settings.get("thumbnail_group_size", 3) or 3),
                 1,
             )
 
         available_count = len(image_files(input_dir)) if input_dir.exists() else 1
-        layout_options = ["auto", "1x1", "2x1", "3x1", "2x2", "3x2", "4x2", "3x3", "4x3", "5x3"]
+        layout_options = ["auto", "1x1", "2x1", "3x1", "2x2", "3x2", "4x2", "3x3", "4x3", "5x3", "5x4", "5x5", "5x6"]
         saved_layout = saved_settings.get("layout", "auto")
         layout_index = layout_options.index(saved_layout) if saved_layout in layout_options else 0
-        vertical_gap = st.slider("Vertical gap", 0, 120, int(saved_settings.get("gap", 34)), key="vertical_gap")
+        vertical_gap = st.number_input(
+            "Vertical gap (px)", 0, 120, int(saved_settings.get("gap", 34)), 2,
+            help="Set to 0 for no vertical space between rows. Use the stepper or type a value.",
+            key="vertical_gap",
+        )
         horizontal_gap_default = int(saved_settings.get("horizontal_gap", vertical_gap) if saved_settings.get("horizontal_gap") is not None else vertical_gap)
         settings = _settings_with_group_size(
             group_size=int(thumbnail_group_size),
@@ -345,7 +349,7 @@ def streamlit_app() -> None:
             padding=st.slider("Outer padding", 0, 300, int(saved_settings.get("padding", 110))),
             gap=vertical_gap,
             horizontal_gap=st.slider("Horizontal gap", 0, 200, horizontal_gap_default),
-            max_comics=st.slider("Images to load", 1, 54, min(54, max(1, int(saved_settings.get("max_comics", available_count) or available_count)))),
+            max_comics=st.slider("Images to load", 1, 100, min(100, max(1, int(saved_settings.get("max_comics", available_count) or available_count)))),
             layout=st.selectbox("Layout", layout_options, index=layout_index),
             crop_padding_percent=0.0,
             output_quality=st.slider("JPEG quality", 75, 100, int(saved_settings.get("output_quality", 94))),
@@ -403,7 +407,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--background", type=Path, help="Background/template image.")
     parser.add_argument("--output", type=Path, default=Path("output"), help="Output folder.")
     parser.add_argument("--size", type=int, default=1600, help="Square output size.")
-    parser.add_argument("--count", type=int, default=54, help="Number of comics to include.")
+    parser.add_argument("--count", type=int, default=100, help="Number of comics to include.")
     parser.add_argument("--group-size", type=int, default=0, help="Split output into thumbnails with this many comics each. Use 0 for one thumbnail.")
     parser.add_argument("--layout", default="auto", help="auto, 2x2, 3x2, 4x3, etc.")
     parser.add_argument("--gap", type=int, default=34, help="Vertical gap between comics.")

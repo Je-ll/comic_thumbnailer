@@ -1,17 +1,17 @@
 {
-  "input_dir": "C:\\Users\\isa\\Desktop\\comics\\listing",
-  "background": "C:\\Users\\isa\\Desktop\\comics\\20260628_110717.jpg",
-  "output_dir": "C:\\Users\\isa\\Desktop\\comics\\done",
+  "input_dir": "C:\\Users\\yaboi\\Desktop\\comics\\listing",
+  "background": "C:\\Users\\yaboi\\Desktop\\comics\\1000023255.jpg",
+  "output_dir": "C:\\Users\\yaboi\\Desktop\\comics\\done",
   "settings": {
-    "canvas_size": 1600,
-    "padding": 8,
-    "gap": 5,
-    "horizontal_gap": 5,
-    "max_comics": 45,
-    "thumbnail_group_size": 3,
+    "canvas_size": 3000,
+    "padding": 28,
+    "gap": 8,
+    "horizontal_gap": 19,
+    "max_comics": 100,
+    "thumbnail_group_size": 12,
     "layout": "auto",
-    "output_quality": 97,
-    "save_cleaned": true,
-    "save_contact_sheet": true
+    "output_quality": 98,
+    "save_cleaned": false,
+    "save_contact_sheet": false
   }
 }

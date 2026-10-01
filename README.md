@@ -39,7 +39,7 @@ python app.py --no-ui --input C:\path\to\raw --background C:\path\to\background.
 
 Use `--group-size 0` to export one thumbnail containing all selected comics. Use `--group-size 3` for collection thumbnails with three comics each; 54 selected photos will produce `listing_thumbnail_01.jpg` through `listing_thumbnail_18.jpg`.
 
-Use layout `5x3` for a 15-comic thumbnail. The UI also lets you set vertical and horizontal gaps separately.
+Use layout `5x3` for a 15-comic thumbnail, or `5x6` for up to 30 comics. The UI also lets you set vertical and horizontal gaps separately; set vertical gap to `0` for the tightest row spacing.
 
 CLI mode requires a manual-corners JSON file:
 
