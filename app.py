@@ -6,17 +6,22 @@ from dataclasses import fields
 from io import BytesIO
 import json
 import logging
+import sqlite3
 from pathlib import Path
 import sys
 
+import cv2
+import numpy as np
 from PIL import Image
 import streamlit as st
 import streamlit.components.v1 as components
 
 from src.config import AppSettings, image_files
 from src.compositor import compose_thumbnail, cv_to_pil_rgb, make_contact_sheet
-from src.detection import DetectionResult, bgr_to_rgb, detect_and_crop, read_image
-from src.export import save_cleaned, save_manifest, save_thumbnail
+from src.crop import warp_perspective
+from src.detection import DetectionResult, bgr_to_rgb, detect_and_crop, read_image, suggest_corners
+from src.export import manifest_entry, save_cleaned, save_manifest, save_thumbnail, write_manifest
+from src.session import Photo, Selection, last_photo, load_selection, open_session, remember_photo, save_selection
 
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -24,6 +29,7 @@ LOGGER = logging.getLogger("comic_thumbnailer")
 
 POINT_LABELS = ["top-left", "top-right", "bottom-right", "bottom-left"]
 UI_STATE_PATH = Path(__file__).with_name("ui_state.json")
+SESSION_PATH = UI_STATE_PATH.with_name("crop_session.sqlite3")
 CORNER_PICKER = None
 
 
@@ -123,190 +129,190 @@ def _parse_corner_text(text: str) -> list[list[float]]:
     return parsed
 
 
-def _canvas_background(path: Path, width: int) -> tuple[Image.Image, float]:
-    image_bgr = read_image(path)
-    image = Image.fromarray(bgr_to_rgb(image_bgr)).convert("RGB")
-    scale = min(1.0, width / image.width)
-    display = image.resize((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
-    return display, scale
-
-
-def _image_data_url(image: Image.Image, quality: int = 90) -> str:
+@st.cache_data(max_entries=4, show_spinner=False)
+def _editor_image(photo: Photo, width: int) -> tuple[Image.Image, tuple[int, int], str]:
+    image = Image.fromarray(bgr_to_rgb(read_image(Path(photo.path))))
+    source_size = image.size
+    if image.width > width:
+        image = image.resize((width, max(1, round(image.height * width / image.width))), Image.Resampling.LANCZOS)
     buffer = BytesIO()
-    image.convert("RGB").save(buffer, "JPEG", quality=quality, optimize=True)
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
+    image.save(buffer, "JPEG", quality=90)
+    url = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    return image, source_size, url
 
 
-def _blank_result(path: Path) -> DetectionResult:
-    image = read_image(path)
-    h, w = image.shape[:2]
-    corners = [[0.0, 0.0], [w - 1.0, 0.0], [w - 1.0, h - 1.0], [0.0, h - 1.0]]
-    return DetectionResult(path, corners, 0.0, "uncropped", image, image.copy(), "Needs manual crop.")
+@st.cache_data(max_entries=128, show_spinner=False)
+def _auto_points(photo: Photo) -> list[list[float]] | None:
+    corners, _, _ = suggest_corners(read_image(Path(photo.path)))
+    return corners.tolist() if corners is not None else None
 
 
-def _apply_manual_crop(path: Path, index: int, settings: AppSettings, points: list[list[float]]) -> None:
-    image_bgr = read_image(path)
-    clamped = _clamp_points(points, (image_bgr.shape[1], image_bgr.shape[0]))
-    st.session_state.crop_results[index] = detect_and_crop(path, settings.crop_padding_percent, clamped)
+def _valid_quad(points: list[list[float]]) -> bool:
+    quad = np.asarray(points, dtype=np.float32)
+    return (quad.shape == (4, 2) and np.isfinite(quad).all()
+            and cv2.isContourConvex(quad) and cv2.contourArea(quad) >= 4)
 
 
-def _try_auto_crop(path: Path, index: int, settings: AppSettings) -> None:
-    auto_result = detect_and_crop(path, settings.crop_padding_percent)
-    st.session_state.crop_results[index] = detect_and_crop(path, settings.crop_padding_percent, auto_result.corners)
-
-
-def _manual_crop_editor(files: list[Path], settings: AppSettings) -> None:
-    if "manual_index" not in st.session_state:
-        st.session_state.manual_index = 0
-    st.session_state.manual_index = max(0, min(int(st.session_state.manual_index), len(files) - 1))
-
-    done = sum(1 for result in st.session_state.crop_results if result.method == "manual")
-    total = len(files)
-    current = st.session_state.manual_index
-
-    st.subheader("Manual Cropping")
-    st.progress(done / total if total else 0, text=f"{done}/{total} images cropped")
-
-    nav_prev, nav_jump, nav_next, nav_uncropped = st.columns([1, 3, 1, 1])
-    with nav_prev:
-        if st.button("Previous", disabled=current == 0):
-            st.session_state.manual_index = current - 1
-            st.rerun()
-    with nav_jump:
-        chosen = st.selectbox(
-            "Image",
-            [path.name for path in files],
-            index=current,
-            key=f"manual_image_select_{current}",
-        )
-        selected_index = [path.name for path in files].index(chosen)
-        if selected_index != current:
-            st.session_state.manual_index = selected_index
-            st.rerun()
-    with nav_next:
-        if st.button("Next", disabled=current >= total - 1):
-            st.session_state.manual_index = current + 1
-            st.rerun()
-    with nav_uncropped:
-        remaining = [idx for idx, result in enumerate(st.session_state.crop_results) if result.method != "manual"]
-        next_remaining = next((idx for idx in remaining if idx > current), remaining[0] if remaining else None)
-        if st.button("Next uncropped", disabled=next_remaining is None):
-            st.session_state.manual_index = next_remaining
-            st.rerun()
-
+def _manual_crop_editor(db, files: list[Path], photos: dict[Path, Photo],
+                        selections: dict[Path, Selection], auto: bool) -> None:
+    folder = str(files[0].resolve().parent)
+    names = [path.name for path in files]
+    nav_key = f"current_photo_{folder}"
+    previous = last_photo(db, folder)
+    pending = st.session_state.pop("next_photo", None)
+    if pending in names:
+        st.session_state[nav_key] = pending
+    if st.session_state.get(nav_key) not in names:
+        st.session_state[nav_key] = previous if previous in names else names[0]
+    name = st.session_state[nav_key]
+    current = names.index(name)
     path = files[current]
-    result = st.session_state.crop_results[current]
-    next_name = files[current + 1].name if current + 1 < total else None
+    photo = photos[path]
+    selection = selections[path]
+    if name != previous:
+        remember_photo(db, folder, name)
+
+    done = sum(item.approved is not None for item in selections.values())
+    st.progress(done / len(files), text=f"{done}/{len(files)} images cropped")
+    back, jump, forward, unfinished = st.columns([1, 3, 1, 1])
+
+    def go(index):
+        st.session_state[nav_key] = names[index]
+
+    back.button("Previous", disabled=current == 0, on_click=go, args=(current - 1,))
+    jump.selectbox("Image", names, key=nav_key)
+    forward.button("Next", disabled=current == len(files) - 1, on_click=go, args=(current + 1,))
+    remaining = [i for i, file in enumerate(files) if selections[file].approved is None]
+    next_index = next((i for i in remaining if i > current), remaining[0] if remaining else current)
+    unfinished.button("Next uncropped", disabled=not remaining, on_click=go, args=(next_index,))
 
     editor_width = st.slider("Editor image max width", 700, 1900, 1300, 50)
     viewport_height = st.slider("Editor viewport height", 450, 1000, 760, 50)
-    display, scale = _canvas_background(path, editor_width)
-
+    display, source_size, url = _editor_image(photo, editor_width)
+    scale = np.array(display.size) / source_size
+    points = selection.draft
+    if points is None and auto:
+        points = _auto_points(photo)
+        if points is not None:
+            save_selection(db, photo, points)
+        else:
+            st.info("No clear cover outline found. Click the four corners to crop this photo.")
+    points = points or []
+    revision = st.session_state.get("picker_revision", 0)
+    picker_key = f"picker_{photo}_{display.size}_{revision}"
     left, right = st.columns([3, 1])
     with left:
-        st.caption("The editor starts fitted to the viewport. Use + / - to zoom, then scroll inside the editor to pan.")
-        initial_points = []
-        if result.method == "manual":
-            initial_points = [{"x": point[0] * scale, "y": point[1] * scale} for point in result.corners]
-        picker_value = _corner_picker_component()(
-            imageData=_image_data_url(display),
-            imageId=f"{path.name}-{display.width}x{display.height}",
-            imageWidth=display.width,
-            imageHeight=display.height,
-            viewportHeight=viewport_height,
-            initialPoints=initial_points,
-            key=f"corner_picker_{path.name}_{result.method}",
-            default={"points": initial_points, "count": len(initial_points), "complete": len(initial_points) == 4},
+        st.caption("Click corners clockwise from the top left. Drag any point to adjust it.")
+        initial = [dict(x=x, y=y) for x, y in np.asarray(points).reshape(-1, 2) * scale]
+        event = _corner_picker_component()(
+            imageData=url, imageId=picker_key, imageWidth=display.width, imageHeight=display.height,
+            viewportHeight=viewport_height, initialPoints=initial, key=picker_key, default=None,
         )
-        image_bgr = read_image(path)
-        display_points = picker_value.get("points", []) if isinstance(picker_value, dict) else []
-        points = _clamp_points([[point["x"] / scale, point["y"] / scale] for point in display_points], (image_bgr.shape[1], image_bgr.shape[0]))
-        selected = len(points)
-        if selected < 4:
-            st.info(f"Selected {selected}/4 points. Next: {POINT_LABELS[selected]}.")
-        elif selected == 4:
-            st.success("Selected 4/4 points. Apply when ready.")
-        else:
-            st.warning(f"Selected {selected} points. Clear the picker and click exactly four.")
+        if event and "eventId" in event and (picker_key, event["eventId"]) != st.session_state.get("last_picker_event"):
+            points = _clamp_points([(p["x"] / scale[0], p["y"] / scale[1]) for p in event["points"]], source_size)
+            save_selection(db, photo, points)
+            st.session_state.last_picker_event = (picker_key, event["eventId"])
 
-        auto_col, apply_col, apply_next_col, skip_col = st.columns(4)
-        with auto_col:
-            if st.button("Try auto corners"):
-                _try_auto_crop(path, current, settings)
+        valid = _valid_quad(points)
+        if len(points) < 4:
+            st.info(f"Selected {len(points)}/4. Next corner is {POINT_LABELS[len(points)]}.")
+        elif not valid:
+            st.warning("Place four distinct corners clockwise around the cover.")
+        else:
+            st.caption("All four corners are saved. Apply the crop to include it in the export.")
+
+        suggest, apply, advance, skip = st.columns(4)
+        if suggest.button("Try auto corners", key=f"suggest_{picker_key}"):
+            suggestion = _auto_points(photo)
+            if suggestion is None:
+                st.warning("No clear cover outline found. Adjust the corners by hand.")
+            else:
+                save_selection(db, photo, suggestion)
+                st.session_state.picker_revision = revision + 1
                 st.rerun()
-        with apply_col:
-            if st.button("Apply crop", disabled=selected != 4):
-                _apply_manual_crop(path, current, settings, points[:4])
-                st.rerun()
-        with apply_next_col:
-            if st.button("Apply and next", disabled=selected != 4):
-                _apply_manual_crop(path, current, settings, points[:4])
-                if next_name is not None:
-                    st.session_state.manual_index = current + 1
-                st.rerun()
-        with skip_col:
-            if st.button("Skip for now", disabled=current >= total - 1):
-                st.session_state.manual_index = current + 1
-                st.rerun()
+
+        apply_here = apply.button("Apply crop", key=f"apply_{picker_key}", disabled=not valid)
+        apply_next = advance.button("Apply and next", key=f"advance_{picker_key}", disabled=not valid)
+        if valid and (apply_here or apply_next):
+            save_selection(db, photo, points, approve=True)
+            if apply_next and current + 1 < len(files):
+                st.session_state.next_photo = names[current + 1]
+            st.rerun()
+        skip.button("Skip for now", disabled=current == len(files) - 1, on_click=go, args=(current + 1,))
 
     with right:
-        status = "Done" if result.method == "manual" else "Needs crop"
-        st.metric("Status", status, f"{current + 1} of {total}")
-        st.image(bgr_to_rgb(result.cropped_bgr), caption="Current crop", width="stretch")
-        if result.method == "manual":
-            st.caption("Current saved corners")
-            st.code(json.dumps(result.corners, indent=2), language="json")
+        st.metric("Export status", "Crop applied" if selection.approved is not None else "Awaiting approval")
+        if valid:
+            preview = warp_perspective(np.asarray(display), np.float32(points) * scale)
+            st.image(preview, caption="Selected crop preview", width="stretch")
+        if selection.approved is not None and points != selection.approved:
+            st.caption("Export uses your last applied corners until you apply these edits.")
         with st.expander("Paste/edit corners"):
-            corner_text = st.text_area(
-                "Corners JSON",
-                value=json.dumps(result.corners, indent=2),
-                height=150,
-                key=f"json_corners_{path.name}",
-            )
-            if st.button("Apply JSON corners", key=f"apply_json_{path.name}"):
+            corner_text = st.text_area("Corners JSON", value=json.dumps(points), height=150,
+                                       key=f"json_{picker_key}_{points}")
+            if st.button("Apply JSON corners", key=f"apply_json_{picker_key}"):
                 try:
-                    _apply_manual_crop(path, current, settings, _parse_corner_text(corner_text))
+                    edited = _parse_corner_text(corner_text)
+                    if not _valid_quad(edited):
+                        raise ValueError("Enter four distinct corners in clockwise order around the cover.")
+                    edited = _clamp_points(edited, source_size)
+                    if not _valid_quad(edited):
+                        raise ValueError("Corners must form a quadrilateral within the image.")
+                    save_selection(db, photo, edited, approve=True)
+                    st.session_state.picker_revision = revision + 1
                     st.rerun()
-                except Exception as exc:
+                except (ValueError, TypeError) as exc:
                     st.error(str(exc))
 
 
-def _thumbnail_panel(settings: AppSettings, background: Path, output_dir: Path) -> None:
-    manual_results = [result for result in st.session_state.crop_results if result.method == "manual"]
-    if not manual_results:
-        st.info("Crop at least one image before creating thumbnails.")
+def _thumbnail_panel(selections: dict[Path, Selection], settings: AppSettings, background: Path, output_dir: Path) -> None:
+    approved = [path for path, selection in selections.items() if selection.approved is not None]
+    if not approved:
+        st.info("Apply at least one crop before creating thumbnails.")
+        return
+    if not background.is_file():
+        st.warning("Choose a background image to preview and export thumbnails.")
         return
 
-    st.subheader("Thumbnail Export")
-    st.caption(f"{len(manual_results)} manually cropped images ready.")
-    previews = _compose_thumbnail_groups(manual_results, background, settings)
-    if len(previews) > 1:
-        preview_index = st.slider("Preview thumbnail number", 1, len(previews), 1)
-        st.caption(f"Export will create {len(previews)} thumbnail JPGs.")
-    else:
-        preview_index = 1
-    st.image(previews[preview_index - 1], caption="Thumbnail preview", width=min(850, settings.canvas_size))
+    groups = _chunks(approved, settings.thumbnail_group_size)
+    thumbnail_count = f"{len(groups)} thumbnail" + ("s" if len(groups) > 1 else "")
+    st.caption(f"Approved images: {len(approved)}. Export size: {thumbnail_count}.")
+    index = st.slider("Preview thumbnail number", 1, len(groups), 1) - 1 if len(groups) > 1 else 0
+    manifest = []
+    sheet_items = []
 
+    def compose_group(group, exporting=False):
+        def comics():
+            for path in group:
+                result = detect_and_crop(path, 0, selections[path].approved)
+                image = cv_to_pil_rgb(result.cropped_bgr)
+                if exporting:
+                    manifest.append(manifest_entry(result))
+                    if settings.save_cleaned:
+                        save_cleaned([result], output_dir, settings.output_quality)
+                    if settings.save_contact_sheet:
+                        sample = image.copy()
+                        sample.thumbnail((280, 280))
+                        sheet_items.append((path.name, sample, 1.0))
+                yield image
+        return compose_thumbnail(comics(), background, settings.canvas_size, settings.padding, settings.gap,
+                                 settings.layout, horizontal_gap=settings.horizontal_gap, comic_count=len(group))
+
+    st.image(compose_group(groups[index]), caption="Thumbnail preview", width=min(850, settings.canvas_size))
     if st.button("Export thumbnails and cleaned comics", type="primary"):
-        output_dir.mkdir(parents=True, exist_ok=True)
-        saved_paths = _save_thumbnail_groups(previews, output_dir, settings.output_quality)
-        if settings.save_cleaned:
-            saved_paths.extend(save_cleaned(manual_results, output_dir, settings.output_quality))
-        if settings.save_contact_sheet:
-            sheet = make_contact_sheet([(r.source_path.name, cv_to_pil_rgb(r.cropped_bgr), 1.0) for r in manual_results])
-            sheet_path = output_dir / "contact_sheet.jpg"
-            sheet.save(sheet_path, "JPEG", quality=92, optimize=True)
-            saved_paths.append(sheet_path)
+        for number, group in enumerate(groups, start=1):
+            name = "listing_thumbnail.jpg" if len(groups) == 1 else f"listing_thumbnail_{number:02d}.jpg"
+            save_thumbnail(compose_group(group, exporting=True), output_dir, name, settings.output_quality)
+        if sheet_items:
+            make_contact_sheet(sheet_items).save(output_dir / "contact_sheet.jpg", "JPEG", quality=92, optimize=True)
         settings.save(output_dir / "settings.json")
-        saved_paths.append(save_manifest(manual_results, settings, output_dir))
-        st.success(f"Exported {len(saved_paths)} files to {output_dir}")
+        write_manifest(manifest, settings, output_dir)
+        st.success(f"Exported {thumbnail_count} to {output_dir}")
 
 
 def streamlit_app() -> None:
     st.set_page_config(page_title="Comic Thumbnailer", layout="wide")
     st.title("Comic Thumbnailer")
-    st.caption("Manual comic corner selection first, clean thumbnail export at the end.")
     saved_ui = _load_ui_state()
     saved_settings = saved_ui.get("settings", {})
 
@@ -315,6 +321,8 @@ def streamlit_app() -> None:
         input_dir = Path(st.text_input("Listing folder", value=saved_ui.get("input_dir", "C:/Users/isa/Desktop/comics/listing")))
         background = Path(st.text_input("Background/template image", value=saved_ui.get("background", str(Path.cwd() / "examples" / "backgrounds" / "pink_empty.jpg"))))
         output_dir = Path(st.text_input("Output folder", value=saved_ui.get("output_dir", "C:/Users/isa/Desktop/comics/done")))
+
+        auto = st.checkbox("Suggest corners on new photos", saved_ui.get("auto_corners", True))
 
         st.header("Export")
         export_options = ["One thumbnail from cropped images", "Split into groups"]
@@ -333,7 +341,7 @@ def streamlit_app() -> None:
                 1,
             )
 
-        available_count = len(image_files(input_dir)) if input_dir.exists() else 1
+        available_count = len(image_files(input_dir)) if input_dir.is_dir() else 1
         layout_options = ["auto", "1x1", "2x1", "3x1", "2x2", "3x2", "4x2", "3x3", "4x3", "5x3", "5x4", "5x5", "5x6"]
         saved_layout = saved_settings.get("layout", "auto")
         layout_index = layout_options.index(saved_layout) if saved_layout in layout_options else 0
@@ -359,6 +367,7 @@ def streamlit_app() -> None:
         _save_ui_state(
             {
                 "input_dir": str(input_dir),
+                "auto_corners": auto,
                 "background": str(background),
                 "output_dir": str(output_dir),
                 "settings": {
@@ -376,29 +385,27 @@ def streamlit_app() -> None:
             }
         )
 
-    if not input_dir.exists():
+    if not input_dir.is_dir():
         st.warning("Choose an existing listing folder.")
         return
-    if not background.exists():
-        st.warning("Choose an existing background image.")
-        return
-
     files = image_files(input_dir)[: settings.max_comics]
     if not files:
         st.warning("No supported images found in the listing folder.")
         return
 
-    folder_key = "|".join(str(path) for path in files)
-    if st.session_state.get("loaded_folder_key") != folder_key:
-        st.session_state.loaded_folder_key = folder_key
-        st.session_state.crop_results = [_blank_result(path) for path in files]
-        st.session_state.manual_index = 0
-
-    tabs = st.tabs(["1. Crop Images", "2. Create Thumbnails"])
-    with tabs[0]:
-        _manual_crop_editor(files, settings)
-    with tabs[1]:
-        _thumbnail_panel(settings, background, output_dir)
+    panel = st.radio("Workspace", ["1. Crop Images", "2. Create Thumbnails"], horizontal=True, label_visibility="collapsed")
+    try:
+        photos = {path: Photo.identify(path) for path in files}
+        with open_session(SESSION_PATH) as db:
+            selections = {path: load_selection(db, photo) for path, photo in photos.items()}
+            if panel == "1. Crop Images":
+                _manual_crop_editor(db, files, photos, selections, auto)
+            else:
+                _thumbnail_panel(selections, settings, background, output_dir)
+    except sqlite3.Error as exc:
+        st.error(f"Cannot access saved corners in {SESSION_PATH}. Check the file permissions and available disk space. {exc}")
+    except FileNotFoundError:
+        st.info("The folder contents changed. Refresh to update the photo list.")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

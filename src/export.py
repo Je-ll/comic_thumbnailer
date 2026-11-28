@@ -36,20 +36,22 @@ def save_thumbnail(image: Image.Image, output_dir: Path, name: str = "listing_th
     return path
 
 
-def save_manifest(results: list[DetectionResult], settings: AppSettings, output_dir: Path) -> Path:
-    path = output_dir / "run_manifest.json"
-    payload = {
-        "settings": settings.__dict__,
-        "images": [
-            {
-                "source": str(result.source_path),
-                "confidence": result.confidence,
-                "method": result.method,
-                "corners": result.corners,
-                "warning": result.warning,
-            }
-            for result in results
-        ],
+def manifest_entry(result: DetectionResult) -> dict:
+    return {
+        "source": str(result.source_path),
+        "confidence": result.confidence,
+        "method": result.method,
+        "corners": result.corners,
+        "warning": result.warning,
     }
+
+
+def write_manifest(images: list[dict], settings: AppSettings, output_dir: Path) -> Path:
+    path = output_dir / "run_manifest.json"
+    payload = {"settings": settings.__dict__, "images": images}
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
+
+
+def save_manifest(results: list[DetectionResult], settings: AppSettings, output_dir: Path) -> Path:
+    return write_manifest([manifest_entry(result) for result in results], settings, output_dir)

@@ -1,2 +1,8 @@
 ui_state.json
 .venv/
+/examples/**
+!/examples/raw/
+!/examples/backgrounds/
+!/examples/*/.gitkeep
+/crop_session.sqlite3*
+__pycache__/

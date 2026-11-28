@@ -6,17 +6,10 @@ import numpy as np
 
 def order_points(points: np.ndarray) -> np.ndarray:
     pts = np.asarray(points, dtype="float32").reshape(4, 2)
-    sums = pts.sum(axis=1)
-    diffs = np.diff(pts, axis=1).reshape(4)
-    return np.array(
-        [
-            pts[np.argmin(sums)],
-            pts[np.argmin(diffs)],
-            pts[np.argmax(sums)],
-            pts[np.argmax(diffs)],
-        ],
-        dtype="float32",
-    )
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    clockwise = pts[np.argsort(angles)]
+    return np.roll(clockwise, -np.argmin(clockwise.sum(axis=1)), axis=0)
 
 
 def expand_quad(points: np.ndarray, percent: float, image_shape: tuple[int, int, int]) -> np.ndarray:
