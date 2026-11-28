@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Sized
 from pathlib import Path
 
 from PIL import Image, ImageFilter, ImageOps
@@ -24,7 +25,7 @@ def _fit_comic(image: Image.Image, box: tuple[int, int]) -> Image.Image:
 
 
 def compose_thumbnail(
-    comics: list[Image.Image],
+    comics: Iterable[Image.Image],
     background_path: Path,
     canvas_size: int = 1600,
     padding: int = 110,
@@ -33,9 +34,14 @@ def compose_thumbnail(
     horizontal_gap: int | None = None,
     shadow: bool = False,
     border: bool = False,
+    comic_count: int | None = None,
 ) -> Image.Image:
     canvas = fit_background(background_path, canvas_size).convert("RGBA")
-    slots = make_slots(len(comics), canvas_size, padding, gap, layout, horizontal_gap)
+    if comic_count is None:
+        if not isinstance(comics, Sized):
+            raise ValueError("Supply comic_count for a stream of comics.")
+        comic_count = len(comics)
+    slots = make_slots(comic_count, canvas_size, padding, gap, layout, horizontal_gap)
     for comic, slot in zip(comics, slots):
         fitted = _fit_comic(comic, (slot.width, slot.height))
         x = slot.x + (slot.width - fitted.width) // 2

@@ -76,23 +76,49 @@ function draw() {
 function sendValue() {
   Streamlit.setComponentValue({
     points,
+    eventId: `${instanceId}-${++eventNumber}`,
     complete: points.length === 4,
     count: points.length,
   });
 }
 
-overlay.addEventListener("click", (event) => {
-  if (points.length >= 4) return;
+let dragging = null;
+const instanceId = Math.random().toString(36).slice(2);
+let eventNumber = 0;
+
+function pointerPosition(event) {
   const rect = overlay.getBoundingClientRect();
-  const x = (event.clientX - rect.left) / zoom;
-  const y = (event.clientY - rect.top) / zoom;
-  points.push({
-    x: Math.max(0, Math.min(args.imageWidth - 1, x)),
-    y: Math.max(0, Math.min(args.imageHeight - 1, y)),
-  });
+  return {
+    x: Math.max(0, Math.min(args.imageWidth - 1, (event.clientX - rect.left) * args.imageWidth / rect.width)),
+    y: Math.max(0, Math.min(args.imageHeight - 1, (event.clientY - rect.top) * args.imageHeight / rect.height)),
+  };
+}
+
+overlay.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || dragging !== null) return;
+  const pos = pointerPosition(event);
+  const hit = points.findIndex(p => Math.hypot(p.x - pos.x, p.y - pos.y) * zoom <= 14);
+  if (hit < 0 && points.length === 4) return;
+  dragging = hit < 0 ? points.length : hit;
+  overlay.setPointerCapture(event.pointerId);
+  points[dragging] = pos;
   draw();
-  sendValue();
 });
+
+overlay.addEventListener("pointermove", (event) => {
+  if (dragging === null || !overlay.hasPointerCapture(event.pointerId)) return;
+  points[dragging] = pointerPosition(event);
+  draw();
+});
+
+function finishDrag(event) {
+  if (dragging === null || !overlay.hasPointerCapture(event.pointerId)) return;
+  dragging = null;
+  overlay.releasePointerCapture(event.pointerId);
+  sendValue();
+}
+overlay.addEventListener("pointerup", finishDrag);
+overlay.addEventListener("pointercancel", finishDrag);
 
 document.getElementById("fit").addEventListener("click", () => {
   fitZoom();
@@ -125,17 +151,14 @@ function onRender(event) {
   const imageChanged = args.imageId !== nextArgs.imageId;
   args = nextArgs;
   viewport.style.height = `${args.viewportHeight || 760}px`;
-  photo.src = args.imageData;
-  photo.onload = () => {
-    if (imageChanged) {
-      points = Array.isArray(args.initialPoints) ? args.initialPoints : [];
-      fitZoom();
-    } else {
-      applyZoom();
-    }
-    setFrameHeight();
-    sendValue();
-  };
+  if (imageChanged) {
+    points = (args.initialPoints || []).map(point => ({ ...point }));
+    photo.src = args.imageData;
+    fitZoom();
+  } else {
+    applyZoom();
+  }
+  setFrameHeight();
 }
 
 Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, onRender);

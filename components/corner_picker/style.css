@@ -53,4 +53,5 @@ button:hover {
 
 #overlay {
   cursor: crosshair;
+  touch-action: none;
 }
